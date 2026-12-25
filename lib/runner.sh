@@ -175,6 +175,15 @@ start_runner() {
     # "Unit runner-mgr-N.scope was already loaded". Poll LoadState until the
     # name is gone (~5s cap) before handing it back to systemd-run.
     scope_teardown "$unit"
+    # OOMPolicy=continue: the kernel kills only the process that blew the cap, so
+    # the job fails with its own error. The default (stop) takes down the whole
+    # scope, Runner.Listener included, and GitHub only shows "shutdown signal".
+    local -a props=(-p MemoryMax="${RUNNER_MEMORY_MAX}" -p MemorySwapMax=0)
+    if systemd_scope_oompolicy_supported; then
+      props+=(-p OOMPolicy=continue)
+    else
+      log_warn "systemd < 253: scope has no OOMPolicy, an OOM kill stops the whole runner."
+    fi
     # --collect: garbage-collect the unit even if it later exits in 'failed'
     # state (e.g. OOM-kill), so it never lingers to block the next start.
     # systemd-run stays alive as the scope controller until run.sh exits, so
@@ -182,7 +191,7 @@ start_runner() {
     (
       cd "$dir" || exit 1
       exec systemd-run --user --scope --quiet --collect --unit="$unit" \
-        -p MemoryMax="${RUNNER_MEMORY_MAX}" -p MemorySwapMax=0 \
+        "${props[@]}" \
         setsid ./run.sh
     ) >> "$log" 2>&1 < /dev/null &
     pid=$!
