@@ -253,6 +253,14 @@ systemd_run_available() {
     && grep -q '\bmemory\b' /sys/fs/cgroup/cgroup.controllers 2>/dev/null
 }
 
+# Scope units accept OOMPolicy= only from systemd 253; older versions reject the
+# property and the runner would fail to start.
+systemd_scope_oompolicy_supported() {
+  local v
+  v=$(systemctl --version 2>/dev/null | awk 'NR==1 {print $2}') || return 1
+  [[ "$v" =~ ^[0-9]+ ]] && (( BASH_REMATCH[0] >= 253 ))
+}
+
 # Fully tear down a transient user scope by unit stem (without ".scope") and
 # block until systemd no longer knows the name, so a subsequent
 # 'systemd-run --unit=<stem>' can't collide with a lingering/failed unit.
