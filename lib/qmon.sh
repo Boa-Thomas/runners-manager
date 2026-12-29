@@ -3,6 +3,12 @@
 # being consumed) and unhealthy/offline runners, then logs the result and pushes
 # an ntfy alert. Designed to run one-shot from a systemd timer every ~30 min.
 #
+# Avalia um ALVO por vez ("org:X" ou "repo:O/R"), porque cada alvo tem seu
+# proprio pool de runners e sua propria fila. So sao avaliados os alvos em que
+# ESTA maquina tem runner: um alvo configurado mas ainda nao provisionado aqui
+# apareceria como "fila cheia e nenhum runner online" — alarme sobre algo que
+# nunca foi nossa responsabilidade.
+#
 # Alerts (only these push to ntfy; every run appends a line to the log):
 #   - GitHub unreachable / PAT rejected (runners invisible from our side).
 #   - Fewer runners online than expected (a runner died / went offline).
@@ -20,7 +26,9 @@
 #     Por isso a medida e sobre run em que NENHUM job comecou.
 #
 # De-dup: a given problem signature pushes once; it re-pushes only when the
-# situation changes, and sends one recovery ping when things normalise.
+# situation changes, and sends one recovery ping when things normalise. O
+# de-dup e POR ALVO — senao um alvo em alerta permanente mascararia a mudanca
+# de estado de outro, que e justamente o evento que se quer receber.
 
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -34,6 +42,10 @@ sanitize_int QMON_STUCK_SECS 1500            # 25 min — under the 30 min caden
 
 qmon_log_file()   { echo "$RM_LOGS/queue-monitor.log"; }
 qmon_state_file() { echo "$RM_STATE/qmon.state"; }
+
+# Chave de state derivada do alvo, restrita a [A-Za-z0-9_] — o state e lido com
+# `grep -E "^${key}="`, entao um alvo com "/", "-" ou "." viraria regex.
+qmon_target_key() { local t="$1"; echo "${t//[^a-zA-Z0-9]/_}"; }
 
 qmon_state_get() {
   local key="$1" file; file="$(qmon_state_file)"
@@ -99,135 +111,146 @@ qmon_notify() {
     || log_warn "ntfy push to ${server%/}/${topic} failed"
 }
 
-# Push only when the problem signature differs from the last one pushed, so an
-# ongoing issue doesn't re-notify every interval. Always marks state=alerting.
+# Push only when the problem signature differs from the last one pushed FOR
+# THIS TARGET, so an ongoing issue doesn't re-notify every interval.
 qmon_maybe_notify() {
-  local sig="$1" title="$2" body="$3" prio="${4:-high}" tags="${5:-warning}"
-  qmon_state_set alerting 1
-  local last; last="$(qmon_state_get last_alert_sig)"
+  local target="$1" sig="$2" title="$3" body="$4" prio="${5:-high}" tags="${6:-warning}"
+  local key; key="$(qmon_target_key "$target")"
+  qmon_state_set "alerting_${key}" 1
+  local last; last="$(qmon_state_get "last_alert_sig_${key}")"
   if [[ "$sig" != "$last" ]]; then
     qmon_notify "$title" "$body" "$prio" "$tags"
-    qmon_state_set last_alert_sig "$sig"
+    qmon_state_set "last_alert_sig_${key}" "$sig"
   fi
 }
 
-# Count workflow runs currently in a given status (capped at 100 — enough to
-# distinguish "empty" from "backed up").
+# Profundidade de fila e maior espera real de um alvo, somando seus repos.
+# Define QM_QUEUED (runs enfileirados) e QM_WAIT (segundos do run mais antigo
+# em que NENHUM job comecou).
+#
 # Runs com `event == "dynamic"` sao do Dependabot (os "npm_and_yarn in /x").
 # Eles rodam na infraestrutura do GitHub e NUNCA consomem runner self-hosted,
 # mas ficam em `queued` por horas — foram vistos 7 parados de 4h a 16h com os
 # 4 runners ociosos. Contar isso criava um piso permanente na profundidade da
-# fila: a fila nunca aparecia vazia, e bastava os 4 runners ficarem ocupados
+# fila: a fila nunca aparecia vazia, e bastava os runners ficarem ocupados
 # para o alerta de "fila parada" disparar por causa de runs que nao dependem
 # de runner nenhum. So conta o que a nossa capacidade pode de fato consumir.
-# `|| echo 0` era ativamente perigoso aqui: uma falha de API virava "fila
-# vazia", exatamente o estado que silencia o alerta. Agora falha e falha.
-qmon_count_runs() {
-  local status="$1" body n
-  body=$(gh_curl GET "/repos/${GITHUB_REPO}/actions/runs?status=${status}&per_page=100") || return 1
-  n=$(printf '%s' "$body" \
-      | jq '[(.workflow_runs // [])[] | select(.event != "dynamic")] | length' 2>/dev/null) || return 1
-  [[ "$n" =~ ^[0-9]+$ ]] || return 1
-  # Teto de 100 por pagina: acima disso a profundidade para de crescer e a fila
-  # parece estavel enquanto acumula. Dizer no log e melhor que truncar calado.
-  if (( n >= 100 )); then
-    qmon_log "NOTE contagem de '${status}' bateu o teto de 100/pagina — profundidade real pode ser maior"
-  fi
-  printf '%s\n' "$n"
-}
-
-# Idade em segundos do run mais antigo que AINDA NAO COMECOU — nenhum job dele
-# iniciado. Ecoa 0 quando nao ha nenhum; devolve != 0 quando NAO CONSEGUIU medir.
 #
-# A distincao importa: 0 e um valor semantico valido ("nada esperando"), entao
-# transformar falha de API em 0 fazia o qmon_check concluir "fila saudavel" e
-# ate mandar o ping de recuperacao — com um run possivelmente parado ha horas.
-#
-# Por que nao basta olhar `status=queued`: o GitHub marca o RUN como `queued`
-# enquanto QUALQUER job dele espera slot, mesmo com os outros ja rodando ou
-# concluidos. Observado neste repo: um run com `completed: 8, queued: 1` — 8 de
-# 9 jobs prontos — aparecia como "enfileirado". Medir a idade desse run diria
-# "esperando ha 30min" sobre algo que esta quase terminando, e o alerta de fila
-# parada dispararia com a fila andando normalmente.
-#
-# O que interessa e run em que NADA comecou: esse sim esta realmente esperando.
-# Varre do mais antigo para o mais novo e para no primeiro que nao tem job
-# iniciado — normalmente 1 ou 2 chamadas extras, nao uma por run.
-qmon_oldest_unstarted_age() {
-  local runs ids id created t now started
-  local body
-  body=$(gh_curl GET "/repos/${GITHUB_REPO}/actions/runs?status=queued&per_page=100") \
-    || return 1
-  runs=$(printf '%s' "$body" \
-        | jq -r '[(.workflow_runs // [])[] | select(.event != "dynamic")]
-                 | sort_by(.created_at) | .[] | "\(.id) \(.created_at)"' 2>/dev/null) || return 1
-  [[ -z "$runs" ]] && { echo 0; return 0; }
+# Devolve != 0 quando NAO CONSEGUIU medir nenhum repo. 0 e valor valido ("nada
+# esperando"): transformar falha de API em 0 faria o monitor concluir "fila
+# saudavel" e ate mandar o ping de recuperacao com um run parado ha horas. Falha
+# em parte dos repos (ex.: um sem permissao) so vai para o log, para um unico
+# repo inacessivel nao virar alerta permanente do alvo inteiro.
+qmon_target_queue() {
+  local t="$1"; shift
+  local repos=("$@")
+  QM_QUEUED=0; QM_WAIT=0
+  local repo body runs id created started jobs_json created_epoch age n now asked=0 failed=0
   now=$(date +%s)
-  while read -r id created; do
-    [[ -n "$id" ]] || continue
-    # Algum job deste run REALMENTE comecou?
+
+  for repo in "${repos[@]}"; do
+    [[ -n "$repo" ]] || continue
+    asked=$(( asked + 1 ))
+    if ! body=$(gh_curl "$t" GET "/repos/${repo}/actions/runs?status=queued&per_page=100") \
+       || ! runs=$(printf '%s' "$body" \
+          | jq -r '[(.workflow_runs // [])[] | select(.event != "dynamic")]
+                   | sort_by(.created_at) | .[] | "\(.id) \(.created_at)"' 2>/dev/null); then
+      failed=$(( failed + 1 ))
+      qmon_log "NOTE nao consegui medir a fila de ${repo}"
+      continue
+    fi
+    [[ -n "$runs" ]] || continue
+
+    n=$(awk 'NF{c++} END{print c+0}' <<< "$runs")
+    QM_QUEUED=$(( QM_QUEUED + n ))
+    # Teto de 100 por pagina: acima disso a profundidade para de crescer e a fila
+    # parece estavel enquanto acumula. Dizer no log e melhor que truncar calado.
+    (( n < 100 )) || qmon_log "NOTE fila de ${repo} bateu o teto de 100/pagina — profundidade real pode ser maior"
+
+    # Varre do mais antigo para o mais novo e para no primeiro run em que nada
+    # comecou — normalmente 1 ou 2 chamadas extras por repo, nao uma por run.
     #
-    # Nao basta `status != "queued"`: job `skipped` tambem sai de queued, e
-    # completa instantaneamente. Este monorepo tem o job `changes` com
-    # path-filters, entao um PR estreito produz varios `completed/skipped`.
-    # Um run cujos jobs REAIS estao todos esperando slot apareceria como "ja
-    # comecou" so por causa dos pulados — e o run genuinamente parado ficaria
-    # invisivel para o alerta. Visto na pratica: run com 5 skipped em que este
-    # filtro contava 7 iniciados quando o certo eram 2.
+    # Nao basta `status != "queued"` para dizer que um job comecou: job
+    # `skipped` tambem sai de queued, e completa instantaneamente. Um monorepo
+    # tem o job `changes` com path-filters, entao um PR estreito produz varios
+    # `completed/skipped`. Um run cujos jobs REAIS estao todos esperando slot
+    # apareceria como "ja comecou" so por causa dos pulados — e o run
+    # genuinamente parado ficaria invisivel para o alerta. Visto na pratica:
+    # run com 5 skipped em que este filtro contava 7 iniciados quando o certo
+    # eram 2.
     #
     # `|| echo 0` seria pior que inutil aqui: uma falha de rede viraria
     # "nada comecou" e ressuscitaria o falso positivo. Em caso de erro,
     # pula o run em vez de chutar.
-    local jobs_json
-    jobs_json=$(gh_curl GET "/repos/${GITHUB_REPO}/actions/runs/${id}/jobs?per_page=100") || continue
-    started=$(echo "$jobs_json" | jq '[(.jobs // [])[]
-                | select(.status == "in_progress"
-                         or (.status == "completed" and .conclusion != "skipped"))] | length' 2>/dev/null)
-    [[ "$started" =~ ^[0-9]+$ ]] || continue   # resposta inesperada: nao chuta
-    (( started > 0 )) && continue              # ja esta sendo trabalhado, nao conta
-    t=$(date -d "$created" +%s 2>/dev/null) || continue
-    (( now > t )) && echo $(( now - t )) || echo 0
-    return
-  done <<< "$runs"
-  echo 0                                    # todos os enfileirados ja comecaram
+    while read -r id created; do
+      [[ -n "$id" ]] || continue
+      jobs_json=$(gh_curl "$t" GET "/repos/${repo}/actions/runs/${id}/jobs?per_page=100") || continue
+      started=$(echo "$jobs_json" | jq '[(.jobs // [])[]
+                  | select(.status == "in_progress"
+                           or (.status == "completed" and .conclusion != "skipped"))] | length' 2>/dev/null)
+      [[ "$started" =~ ^[0-9]+$ ]] || continue   # resposta inesperada: nao chuta
+      (( started > 0 )) && continue              # ja esta sendo trabalhado, nao conta
+      created_epoch=$(date -d "$created" +%s 2>/dev/null) || continue
+      age=0; (( now > created_epoch )) && age=$(( now - created_epoch ))
+      (( age > QM_WAIT )) && QM_WAIT=$age
+      break
+    done <<< "$runs"
+  done
+  (( asked == 0 || failed < asked ))
 }
 
-# One evaluation pass. Returns 0 always (a monitor shouldn't fail the timer);
-# problems are reported via log + ntfy.
-qmon_check() {
-  require_env
+# Avalia UM alvo. Nunca falha o timer: problemas viram log + ntfy.
+qmon_check_target() {
+  local t="$1"
+  local label; label="$(target_label "$t")"
 
-  # Expected online = local runners not deliberately stopped (matches watchdog).
+  # Expected online = runners locais DESTE alvo nao parados de proposito
+  # (mesmo criterio do watchdog).
   local expected=0 id ds
-  for id in $(list_local_runners); do
+  for id in $(list_local_runners_for "$t"); do
     ds="$(runner_state_get "$id" desired_state)" || true   # sem isto, chave ausente aborta o check inteiro sob set -e
     [[ "$ds" == "stopped" ]] || expected=$((expected + 1))
   done
 
-  # Alertas indo para servidor publico sem autenticacao: o topico e o unico
-  # segredo, e o corpo carrega nome do repo e dos runners. Quem descobrir o
-  # topico le o status do CI e pode forjar alerta.
-  if [[ "${NTFY_SERVER:-https://ntfy.sh}" == *ntfy.sh* && -z "${NTFY_TOKEN:-}" && -n "${NTFY_TOPIC:-}" ]]; then
-    qmon_log "NOTE alertas vao para servidor publico sem auth — veja SECURITY.md"
+  # Sem runner nosso no alvo, nao ha nada que esta maquina possa consumir nem
+  # consertar. Registra e sai — ver comentario do cabecalho.
+  if [[ -z "$(list_local_runners_for "$t")" ]]; then
+    qmon_log "SKIP ${label} :: nenhum runner local neste alvo"
+    return 0
   fi
 
   # --- GitHub reachability / auth ---
-  local repo_code
-  repo_code=$(gh_http_code "/repos/${GITHUB_REPO}")
-  if [[ "$repo_code" != "200" ]]; then
-    qmon_log "ALERT github-unreachable http=${repo_code} (PAT expired? network down?)"
-    qmon_maybe_notify "gh-${repo_code}" "runner-mgr: sem acesso ao GitHub" \
-      "HTTP ${repo_code} ao consultar ${GITHUB_REPO}. PAT expirado ou rede caiu — runners invisiveis." \
+  local code
+  code=$(gh_curl_code "$t" GET "$(gh_base "$t")")
+  if [[ "$code" != "200" ]]; then
+    qmon_log "ALERT ${label} github-unreachable http=${code} (PAT expired? network down?)"
+    qmon_maybe_notify "$t" "gh-${code}" "runner-mgr: sem acesso ao GitHub" \
+      "HTTP ${code} ao consultar ${label}. PAT expirado ou rede caiu — runners invisiveis." \
       max rotating_light
     return 0
   fi
 
   # --- runner health ---
+  # Ler a org com sucesso NAO garante poder listar os runners dela: sem a
+  # permissao de self-hosted runners a API devolve 403, e `jq '.runners // []'`
+  # transforma esse corpo de erro num array vazio. O monitor entao anunciaria
+  # "0 runners online" — um diagnostico errado que manda o operador procurar
+  # processo morto quando o problema e permissao de token.
+  local rcode
+  rcode=$(gh_curl_code "$t" GET "$(gh_base "$t")/actions/runners?per_page=1")
+  if [[ "$rcode" != "200" ]]; then
+    qmon_log "ALERT ${label} runners-invisiveis http=${rcode} (token sem permissao de self-hosted runners?)"
+    qmon_maybe_notify "$t" "runners-${rcode}" "runner-mgr: ${label} runners invisiveis" \
+      "HTTP ${rcode} ao listar runners de ${label}. Rode 'runner-mgr targets' — provavelmente falta permissao no PAT." \
+      high rotating_light
+    return 0
+  fi
+
   local runners_json total online busy offline_names idle
-  if ! runners_json="$(gh_list_runners)"; then
-    qmon_log "ALERT runner-list-failed — /repos respondeu 200 mas a listagem de runners falhou"
-    qmon_maybe_notify "gh-list-fail" "runner-mgr: nao consegui listar os runners" \
-      "A API respondeu ao /repos de ${GITHUB_REPO} mas falhou ao listar runners. Estado da frota desconhecido." \
+  if ! runners_json="$(gh_list_runners "$t")"; then
+    qmon_log "ALERT ${label} runner-list-failed — a listagem de runners falhou"
+    qmon_maybe_notify "$t" "gh-list-fail" "runner-mgr: nao consegui listar os runners" \
+      "A API falhou ao listar os runners de ${label}. Estado da frota desconhecido." \
       high warning
     return 0
   fi
@@ -238,28 +261,24 @@ qmon_check() {
   idle=$(( online - busy )); (( idle < 0 )) && idle=0
 
   # --- queue depth ---
-  # `queued_for` = idade do run enfileirado MAIS ANTIGO, nao ha quanto tempo a
-  # fila esta continuamente nao-vazia (que era o que o antigo `queued_since`
-  # media). A diferenca importa: um CI saudavel e bem utilizado quase sempre
-  # tem algum run esperando, entao aquele contador nunca zerava e crescia para
-  # sempre — 100% de utilizacao disparava "fila parada". Visto na pratica:
-  # alerta de "2 run(s) ha 26min sem runner ocioso" com a fila drenando normal.
-  # Idade do mais antigo distingue os dois casos: fila cheia com runs jovens e
-  # saude; run especifico parado ha 25min e problema.
-  local queued queued_for
-  if ! queued="$(qmon_count_runs queued)"; then
-    qmon_log "ALERT queue-count-failed — nao consegui medir a profundidade da fila"
-    qmon_maybe_notify "gh-queue-fail" "runner-mgr: nao consegui medir a fila" \
-      "A API do GitHub falhou ao contar os runs enfileirados de ${GITHUB_REPO}." high warning
-    return 0
-  fi
-  if ! queued_for="$(qmon_oldest_unstarted_age)"; then
-    qmon_log "ALERT queue-age-failed — nao consegui medir ha quanto tempo o run mais antigo espera"
-    qmon_maybe_notify "gh-queue-age-fail" "runner-mgr: nao consegui medir a espera da fila" \
-      "A API do GitHub falhou ao listar os runs enfileirados de ${GITHUB_REPO}. Fila com ${queued} run(s), estado real desconhecido." \
+  # `QM_WAIT` = idade do run enfileirado MAIS ANTIGO em que nada comecou, nao ha
+  # quanto tempo a fila esta continuamente nao-vazia (que era o que o antigo
+  # `queued_since` media). A diferenca importa: um CI saudavel e bem utilizado
+  # quase sempre tem algum run esperando, entao aquele contador nunca zerava e
+  # crescia para sempre — 100% de utilizacao disparava "fila parada". Visto na
+  # pratica: alerta de "2 run(s) ha 26min sem runner ocioso" com a fila drenando
+  # normal. Idade do mais antigo distingue os dois casos.
+  local -a repos=()
+  local repo_list
+  if ! repo_list="$(gh_target_repos "$t")" \
+     || ! { mapfile -t repos <<< "$repo_list"; qmon_target_queue "$t" "${repos[@]}"; }; then
+    qmon_log "ALERT ${label} queue-measure-failed — nao consegui medir a fila"
+    qmon_maybe_notify "$t" "gh-queue-fail" "runner-mgr: nao consegui medir a fila" \
+      "A API do GitHub falhou ao consultar a fila de ${label}. Estado real desconhecido." \
       high warning
     return 0
   fi
+  local queued="$QM_QUEUED" queued_for="$QM_WAIT"
 
   # --- decide ---
   local -a problems=()
@@ -274,21 +293,42 @@ qmon_check() {
     fi
   fi
 
-  local summary="queued=${queued} espera_max=$((queued_for/60))min online=${online}/${expected} busy=${busy} idle=${idle}"
+  local summary="repos=${#repos[@]} queued=${queued} espera_max=$((queued_for/60))min online=${online}/${expected} busy=${busy} idle=${idle}"
+  local key; key="$(qmon_target_key "$t")"
 
   if (( ${#problems[@]} > 0 )); then
     local msg; msg="$(printf '%s; ' "${problems[@]}")"; msg="${msg%; }"
-    qmon_log "ALERT ${summary} :: ${msg}"
+    qmon_log "ALERT ${label} ${summary} :: ${msg}"
     local sig="down$((expected-online))|q$(( queued>0 ? 1 : 0 ))|idle${idle}"
-    qmon_maybe_notify "$sig" "runner-mgr: fila/runners com problema" \
+    qmon_maybe_notify "$t" "$sig" "runner-mgr: ${label} com problema" \
       "${msg} [${summary}]" high warning
   else
-    qmon_log "OK ${summary}"
-    if [[ "$(qmon_state_get alerting)" == "1" ]]; then
-      qmon_notify "runner-mgr: recuperado" "Fila/runners normalizaram. ${summary}" default white_check_mark
+    qmon_log "OK ${label} ${summary}"
+    if [[ "$(qmon_state_get "alerting_${key}")" == "1" ]]; then
+      qmon_notify "runner-mgr: ${label} recuperado" "Fila/runners normalizaram. ${summary}" default white_check_mark
     fi
-    qmon_state_set alerting 0
-    qmon_state_set last_alert_sig ""
+    qmon_state_set "alerting_${key}" 0
+    qmon_state_set "last_alert_sig_${key}" ""
   fi
+  return 0
+}
+
+# One evaluation pass over every configured target. Returns 0 always (a monitor
+# shouldn't fail the timer).
+qmon_check() {
+  require_env
+  # Alertas indo para servidor publico sem autenticacao: o topico e o unico
+  # segredo, e o corpo carrega nome do repo e dos runners. Quem descobrir o
+  # topico le o status do CI e pode forjar alerta.
+  if [[ "${NTFY_SERVER:-https://ntfy.sh}" == *ntfy.sh* && -z "${NTFY_TOKEN:-}" && -n "${NTFY_TOPIC:-}" ]]; then
+    qmon_log "NOTE alertas vao para servidor publico sem auth — veja SECURITY.md"
+  fi
+  local t
+  for t in $(rm_targets); do
+    # Um alvo quebrado (token revogado, org renomeada) nao pode impedir a
+    # avaliacao dos demais — este laco e a unica chance que os outros alvos tem
+    # de alertar nesta rodada.
+    qmon_check_target "$t" || qmon_log "ERRO ao avaliar $(target_label "$t") — seguindo para o proximo"
+  done
   return 0
 }

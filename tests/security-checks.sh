@@ -159,7 +159,7 @@ RM_ROOT="$SANDBOX" ARGV_LOG="$ARGV_LOG" PATH="$SANDBOX/bin:$PATH" bash -c "
   source '$REPO_ROOT/lib/github.sh'
   GITHUB_TOKEN=ghp_SEGREDO_QUE_NAO_PODE_VAZAR
   GITHUB_REPO=dono/repo
-  gh_curl GET /repos/dono/repo >/dev/null 2>&1
+  gh_curl repo:dono/repo GET /repos/dono/repo >/dev/null 2>&1
 " >/dev/null 2>&1
 
 if grep -q 'ghp_SEGREDO_QUE_NAO_PODE_VAZAR' "$ARGV_LOG" 2>/dev/null; then
@@ -200,20 +200,20 @@ api() {  # api <codigo-http> <trecho>
 
 : > "$SANDBOX/calls"
 printf '{\n  "full_name": "dono/repo",\n  "private": false\n}\n' > "$SANDBOX/body1.json"
-got="$(api 200 'gh_curl GET /repos/dono/repo | jq -r .full_name')"
+got="$(api 200 'gh_curl repo:dono/repo GET /repos/dono/repo | jq -r .full_name')"
 [[ "$got" == "dono/repo" ]] \
   && ok "corpo multi-linha e devolvido inteiro, sem a linha do status" \
   || bad "corpo multi-linha veio errado: '$got'"
 
 : > "$SANDBOX/calls"
-if api 401 'gh_curl GET /repos/dono/repo' >/dev/null; then
+if api 401 'gh_curl repo:dono/repo GET /repos/dono/repo' >/dev/null; then
   bad "gh_curl devolveu 0 num 401 (era o bug: erro virava corpo vazio)"
 else
   ok "gh_curl devolve != 0 num 401"
 fi
 
 : > "$SANDBOX/calls"
-if api 403 'gh_list_runners' >/dev/null; then
+if api 403 'gh_list_runners repo:dono/repo' >/dev/null; then
   bad "gh_list_runners devolveu 0 num 403 — voltaria a virar '[]' silencioso"
 else
   ok "gh_list_runners propaga a falha em vez de devolver lista vazia"
@@ -223,7 +223,7 @@ fi
 : > "$SANDBOX/calls"
 jq -nc '{runners: [range(100) | {id: ., name: "r\(.)"}]}' > "$SANDBOX/body1.json"
 jq -nc '{runners: [{id: 100, name: "r100"}]}'              > "$SANDBOX/body2.json"
-total="$(api 200 'gh_list_runners | jq length')"
+total="$(api 200 'gh_list_runners repo:dono/repo | jq length')"
 [[ "$total" == "101" ]] \
   && ok "gh_list_runners segue a paginacao (101 runners em 2 paginas)" \
   || bad "paginacao nao seguida: veio '$total' em vez de 101"
@@ -437,12 +437,65 @@ if CALL_COUNT="$SANDBOX/calls" FAKE_DIR="$SANDBOX" FAKE_CODE=500 \
      set -uo pipefail
      source '$REPO_ROOT/lib/qmon.sh'
      GITHUB_TOKEN=ghp_x; GITHUB_REPO=dono/repo
-     qmon_oldest_unstarted_age
+     qmon_target_queue repo:dono/repo dono/repo
    " >/dev/null 2>&1; then
-  bad "qmon_oldest_unstarted_age devolveu 0 numa falha de API (fila pareceria saudavel)"
+  bad "qmon_target_queue devolveu 0 numa falha de API (fila pareceria saudavel)"
 else
-  ok "qmon_oldest_unstarted_age propaga a falha em vez de ecoar 0"
+  ok "qmon_target_queue propaga a falha em vez de medir 0"
 fi
+
+# --------------------------------------------------------------------------
+group "Multi-alvo — sobrevive ao parser do .env"
+# --------------------------------------------------------------------------
+cat > "$SANDBOX/.env" <<'EOF'
+GITHUB_TOKEN=tok_org
+GITHUB_TOKEN_PERSONAL=tok_pessoal
+GITHUB_TOKEN_MEU_USUARIO="$GITHUB_TOKEN_PERSONAL"
+RUNNER_TARGETS="org:Minha-Org, meu-usuario/app"
+EOF
+chmod 600 "$SANDBOX/.env"
+expect_eq "RUNNER_TARGETS com espaco e lido e normalizado" $'org:Minha-Org\nrepo:meu-usuario/app' \
+  'require_env; rm_targets'
+expect_eq "default_target devolve o primeiro alvo e nao morre de SIGPIPE" "org:Minha-Org 0" \
+  'require_env; set -o pipefail; f=0; for _ in {1..100}; do x="$(default_target)" || f=$((f+1)); done; printf "%s %s" "$x" "$f"'
+expect_eq "token por owner resolve referencia a outra variavel de token" "tok_pessoal" \
+  'require_env; target_token repo:meu-usuario/app'
+expect_eq "alvo sem token proprio cai em GITHUB_TOKEN" "tok_org" \
+  'require_env; target_token org:Minha-Org'
+expect_eq "alvo org usa /orgs, alvo repo usa /repos" "/orgs/Minha-Org /repos/meu-usuario/app" \
+  'printf "%s %s" "$(gh_base org:Minha-Org)" "$(gh_base repo:meu-usuario/app)"'
+
+rm -f "$SANDBOX/REF_PWN"
+cat > "$SANDBOX/.env" <<EOF
+GITHUB_TOKEN=tok_org
+GITHUB_TOKEN_X=\$(touch $SANDBOX/REF_PWN)
+GITHUB_TOKEN_Y=\$HOME
+RUNNER_LABELS=\$GITHUB_TOKEN
+RUNNER_TARGETS=org:X
+EOF
+expect_refuse "recusa token com substituicao de comando" 'require_env'
+[[ -f "$SANDBOX/REF_PWN" ]] && bad "referencia de token EXECUTOU comando" \
+  || ok "referencia de token nao executa comando"
+expect_eq "referencia so vale entre variaveis de token" '$HOME $GITHUB_TOKEN' \
+  'load_env; printf "%s %s" "$GITHUB_TOKEN_Y" "$RUNNER_LABELS"'
+printf 'GITHUB_TOKEN=tok\nRUNNER_TARGETS=org:X/../y\n' > "$SANDBOX/.env"
+expect_refuse "recusa alvo com travessia" 'require_env'
+
+# Re-registro tem de voltar ao alvo gravado no state, nao ao default.
+rm -f "$EPH/.runner" "$EPH/.credentials" "$EPH/config-args.txt"
+mkdir -p "$EPH"
+printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$*" > "$PWD/config-args.txt"\n' > "$EPH/config.sh"; chmod +x "$EPH/config.sh"
+in_sandbox 'RUNNER_TARGETS="org:Padrao,dono/app"; gh_registration_token() { echo falso; }
+  runner_state_set 2 target repo:dono/app; ensure_registered 2' >/dev/null
+grep -q -- '--url https://github.com/dono/app ' "$EPH/config-args.txt" 2>/dev/null \
+  && ok "re-registro volta ao alvo do runner, nao ao default" \
+  || bad "re-registro foi para o alvo errado: $(cat "$EPH/config-args.txt" 2>/dev/null)"
+
+# OOMPolicy so em systemd >= 253.
+for v in 249:nao 252:nao 253:sim 255:sim; do
+  expect_eq "OOMPolicy em systemd ${v%%:*}: ${v##*:}" "${v##*:}" \
+    "systemctl() { echo 'systemd ${v%%:*} (x)'; }; systemd_scope_oompolicy_supported && printf sim || printf nao"
+done
 
 # --------------------------------------------------------------------------
 group "Regressoes — bugs ja corrigidos no passado continuam corrigidos"

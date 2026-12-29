@@ -40,7 +40,7 @@ die() { log_error "$*"; exit 1; }
 
 # Chaves aceitas no .env. Tudo fora desta lista e ignorado com aviso.
 RM_ENV_KEYS=(
-  GITHUB_TOKEN GITHUB_REPO
+  GITHUB_TOKEN GITHUB_REPO RUNNER_TARGETS
   RUNNER_LABELS RUNNER_WORKDIR RUNNER_GROUP
   RUNNER_EPHEMERAL RUNNER_WIPE_WORK RUNNER_SKIP_CHECKSUM
   MAX_RUNNERS RUNNER_MEMORY_MAX MEM_OS_RESERVE_MIB
@@ -86,7 +86,8 @@ env_key_allowed() {
   for allowed in "${RM_ENV_KEYS[@]}"; do
     [[ "$k" == "$allowed" ]] && return 0
   done
-  return 1
+  # Token por owner (GITHUB_TOKEN_<OWNER>, veja target_token).
+  [[ "$k" =~ ^GITHUB_TOKEN_[A-Z0-9_]+$ ]]
 }
 
 # Le o .env como DADOS, nunca como codigo.
@@ -121,6 +122,14 @@ load_env() {
     elif [[ ${#val} -ge 2 && "$val" == "'"*"'" ]]; then
       val="${val:1:${#val}-2}"
     fi
+    # Unica expansao aceita: um token apontando para outro (`"$GITHUB_TOKEN"`),
+    # e so se a referencia for o valor INTEIRO. E leitura de variavel por nome,
+    # nao avaliacao: nada aqui chega a virar comando.
+    if [[ "$key" == GITHUB_TOKEN* && "$val" =~ ^\$\{?(GITHUB_TOKEN(_[A-Z0-9_]+)?)\}?$ ]]; then
+      local ref="${BASH_REMATCH[1]}"
+      val="${!ref:-}"
+      [[ -n "$val" ]] || log_warn "${envname}: ${key} aponta para ${ref}, que esta vazia ou definida depois"
+    fi
     local pat; pat="$(env_key_pattern "$key")"
     if [[ -n "$pat" && -n "$val" ]] && ! [[ "$val" =~ $pat ]]; then
       log_warn "${envname}: ${key}='${val}' fora do formato esperado — ignorado"
@@ -144,17 +153,27 @@ require_env() {
 
   load_env || die "Falha ao ler $RM_ENV"
   [[ -n "${GITHUB_TOKEN:-}" ]] || die "GITHUB_TOKEN is empty in $RM_ENV"
-  [[ -n "${GITHUB_REPO:-}" ]]  || die "GITHUB_REPO is empty in $RM_ENV"
+  # Um alvo pode vir de RUNNER_TARGETS (multi-alvo) ou do GITHUB_REPO legado.
+  local targets t
+  targets="$(rm_targets)"
+  [[ -n "$targets" ]] || \
+    die "Nenhum alvo configurado — defina RUNNER_TARGETS (ou GITHUB_REPO) em $RM_ENV"
 
   # O token vai para um arquivo de config do curl entre aspas duplas (para ficar
   # fora do argv — veja gh_auth_config). Um `"` ou `\` ali quebraria o parser do
   # curl e poderia injetar outra opcao. Nenhum formato de PAT do GitHub usa
-  # esses caracteres, entao recusar e barato.
+  # esses caracteres, entao recusar e barato. Vale para o token de CADA alvo.
   [[ "$GITHUB_TOKEN" =~ ^[A-Za-z0-9_.~-]+$ ]] \
     || die "GITHUB_TOKEN contem caracteres inesperados — verifique $RM_ENV"
-  # Interpolado direto em caminhos de URL da API.
-  [[ "$GITHUB_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
+  [[ -z "${GITHUB_REPO:-}" || "$GITHUB_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] \
     || die "GITHUB_REPO invalido: '$GITHUB_REPO' (esperado: owner/repo)"
+  for t in $targets; do
+    # Interpolado direto em caminhos de URL da API.
+    [[ "$t" =~ ^(org:[A-Za-z0-9._-]+|repo:[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$ ]] \
+      || die "Alvo invalido: '$t' (esperado: org:<org> ou <owner>/<repo>)"
+    [[ "$(target_token "$t")" =~ ^[A-Za-z0-9_.~-]+$ ]] \
+      || die "$(target_token_var "$t") contem caracteres inesperados — verifique $RM_ENV"
+  done
   # Vira componente de caminho dentro do diretorio do runner.
   [[ "${RUNNER_WORKDIR:-_work}" =~ ^[A-Za-z0-9._-]+$ ]] \
     || die "RUNNER_WORKDIR invalido: '${RUNNER_WORKDIR}'"
@@ -452,4 +471,130 @@ human_elapsed() {
   elif (( diff < 86400 )); then echo "$((diff/3600))h"
   else                          echo "$((diff/86400))d"
   fi
+}
+
+# ---------------------------------------------------------------------------
+# Alvos de registro (targets)
+#
+# Um runner se registra em UM alvo, e o alvo decide quais repos podem usa-lo.
+# So existem dois niveis uteis nesta maquina:
+#
+#   org:<org>           -> serve TODOS os repos daquela organizacao. Pool
+#                          elastico: quem tem fila pega quem esta livre. E o
+#                          unico jeito de varios repos dividirem o mesmo
+#                          orcamento de RAM (aqui MAX_RUNNERS x RUNNER_MEMORY_MAX).
+#   repo:<owner>/<repo> -> serve apenas aquele repositorio.
+#
+# NAO existe runner a nivel de CONTA PESSOAL. A API do GitHub tem runner de
+# repositorio, de organizacao e de enterprise — nada de "runner do usuario".
+# Um repo de conta pessoal (ex.: meu-usuario/meu-app) so pode ter runner
+# repo-level, dedicado. Por isso o alvo e por-entrada em vez de um escopo
+# global: esta maquina hospeda runners de org e de repo ao mesmo tempo.
+#
+# Token por alvo: um PAT fine-grained tem UM "Resource owner", entao o token da
+# org NAO alcanca repos pessoais (404) e o pessoal NAO alcanca a org (404) —
+# ja verificado neste setup. Cada alvo resolve seu token via
+# GITHUB_TOKEN_<OWNER> (owner em maiusculas, nao-alfanumerico -> "_"), caindo
+# para GITHUB_TOKEN quando essa variavel nao existe. Ver 'runner-mgr targets'.
+# ---------------------------------------------------------------------------
+
+# Normaliza um alvo: aceita "org:X", "repo:O/R" e o atalho "O/R" (= repo:O/R).
+# Ecoa vazio quando a forma nao e reconhecida.
+target_normalize() {
+  local t="${1:-}"
+  t="${t//[[:space:]]/}"
+  [[ -n "$t" ]] || { echo ""; return; }
+  case "$t" in
+    org:*/*)  echo "" ;;                       # "org:" nunca leva barra
+    org:?*)   echo "$t" ;;
+    repo:*/*) echo "$t" ;;
+    repo:*)   echo "" ;;                       # repo sem owner/name
+    */*)      echo "repo:$t" ;;                # atalho compativel com GITHUB_REPO
+    *)        echo "" ;;
+  esac
+}
+
+# Lista os alvos configurados, um por linha, normalizados e sem duplicatas.
+# Fonte: RUNNER_TARGETS (separado por virgula); na ausencia dela, o GITHUB_REPO
+# legado — assim um .env antigo continua funcionando sem edicao.
+rm_targets() {
+  local raw="${RUNNER_TARGETS:-}" t norm
+  [[ -n "$raw" ]] || raw="${GITHUB_REPO:-}"
+  [[ -n "$raw" ]] || return 0
+  local -A seen=()
+  local IFS=','
+  for t in $raw; do
+    norm="$(target_normalize "$t")"
+    [[ -n "$norm" ]] || { log_warn "Alvo ignorado (forma invalida): '$t'"; continue; }
+    [[ -n "${seen[$norm]:-}" ]] && continue
+    seen["$norm"]=1
+    echo "$norm"
+  done
+}
+
+# Primeiro alvo da lista — usado quando 'up' nao recebe --target e como
+# fallback para runners antigos cujo state nao tem a chave 'target'.
+#
+# Sem `| head -1`: com mais de um alvo o head sai na primeira linha, rm_targets
+# leva SIGPIPE (141) e, sob pipefail + errexit, `target="$(default_target)"`
+# encerrava o `up` sem nenhuma mensagem.
+default_target() {
+  local all
+  all="$(rm_targets)"
+  printf '%s\n' "${all%%$'\n'*}"
+}
+
+target_kind()  { echo "${1%%:*}"; }            # org | repo
+target_name()  { echo "${1#*:}"; }             # X   | O/R
+target_owner() { local n; n="$(target_name "$1")"; echo "${n%%/*}"; }
+
+# Sufixo de variavel de ambiente derivado do owner: "meu-usuario" -> "MEU_USUARIO".
+target_slug() {
+  local o; o="$(target_owner "$1")"
+  o="${o//[^a-zA-Z0-9]/_}"
+  echo "${o^^}"
+}
+
+# Token a usar para este alvo: GITHUB_TOKEN_<OWNER>, senao GITHUB_TOKEN.
+target_token() {
+  local var="GITHUB_TOKEN_$(target_slug "$1")"
+  local val="${!var:-}"
+  [[ -n "$val" ]] && { echo "$val"; return; }
+  echo "${GITHUB_TOKEN:-}"
+}
+
+# Nome da variavel escolhida — so para o comando 'targets' explicar a origem.
+target_token_var() {
+  local var="GITHUB_TOKEN_$(target_slug "$1")"
+  [[ -n "${!var:-}" ]] && echo "$var" || echo "GITHUB_TOKEN"
+}
+
+# URL passada ao config.sh --url do runner.
+target_url() {
+  case "$(target_kind "$1")" in
+    org) echo "https://github.com/$(target_name "$1")" ;;
+    *)   echo "https://github.com/$(target_name "$1")" ;;
+  esac
+}
+
+# Rotulo curto para tabelas: "org:Minha-Org" -> "org/Minha-Org".
+target_label() { echo "$(target_kind "$1")/$(target_name "$1")"; }
+
+# Alvo de um runner ja provisionado. Runners criados antes do suporte
+# multi-alvo nao tem a chave no state; para eles o alvo e o default (que, num
+# .env legado, e exatamente o GITHUB_REPO em que foram registrados).
+runner_target() {
+  local id="$1" t
+  t="$(runner_state_get "$id" "target")" || true
+  [[ -n "$t" ]] || t="$(default_target)"
+  echo "$t"
+}
+
+# IDs locais que pertencem a um alvo.
+list_local_runners_for() {
+  local want="$1" id
+  for id in $(list_local_runners); do
+    [[ "$(runner_target "$id")" == "$want" ]] && echo "$id"
+  done
+  return 0
 }

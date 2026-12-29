@@ -27,14 +27,18 @@ require_cmd jq curl tar sha256sum realpath
 cmd_help() {
   cat <<EOF
 ${C_BOLD}runner-mgr${C_RESET} — GitHub Actions self-hosted runner manager
-                       ${C_DIM}repo: ${GITHUB_REPO:-(not configured)}${C_RESET}
+                       ${C_DIM}alvos: ${RUNNER_TARGETS:-${GITHUB_REPO:-(not configured)}}${C_RESET}
 
 ${C_BOLD}USAGE${C_RESET}
   runner-mgr <command> [args]
 
 ${C_BOLD}COMMANDS${C_RESET}
-  ${C_CYAN}setup${C_RESET}                   Interactive first-time configuration (PAT + repo)
-  ${C_CYAN}up${C_RESET} [N] [--force]        Start N new runners (default: 1). --force bypasses MAX_RUNNERS cap.
+  ${C_CYAN}setup${C_RESET}                   Interactive first-time configuration (PAT + alvos)
+  ${C_CYAN}targets${C_RESET}                 Lista os alvos, o token de cada um e se ele pode administrar runners
+  ${C_CYAN}set-token${C_RESET} <VAR>         Grava um token no .env: le em silencio, valida e faz backup antes
+  ${C_CYAN}up${C_RESET} [N] [--target T] [--force]
+                          Start N new runners (default: 1) no alvo T (default: o primeiro
+                          de RUNNER_TARGETS). --force bypasses MAX_RUNNERS cap.
   ${C_CYAN}down${C_RESET} <id|all>           Stop and unregister runner(s)
   ${C_CYAN}stop${C_RESET} <id|all>           Stop process but keep registration
   ${C_CYAN}start${C_RESET} <id|all>          Start a previously stopped runner
@@ -58,11 +62,23 @@ ${C_BOLD}COMMANDS${C_RESET}
 
 ${C_BOLD}EXAMPLES${C_RESET}
   runner-mgr setup                  # first-time config
-  runner-mgr up 4                   # spin up 4 runners
+  runner-mgr targets                # quais alvos, com qual token, e se da para administrar
+  runner-mgr up 4                   # 4 runners no alvo default
+  runner-mgr up 2 --target org:Minha-Org              # pool da org
+  runner-mgr up 1 --target meu-usuario/meu-app        # runner dedicado a um repo pessoal
   runner-mgr monitor                # live dashboard
   runner-mgr logs 2 -f              # tail runner-2's log
   runner-mgr down all               # tear everything down
   runner-mgr down 3                 # remove runner-3 only
+
+${C_BOLD}ALVOS${C_RESET} (RUNNER_TARGETS no .env, separados por virgula)
+  ${C_CYAN}org:<org>${C_RESET}           Um pool que serve TODOS os repos da organizacao. Unica forma de
+                      varios repos dividirem o mesmo orcamento de RAM desta maquina.
+  ${C_CYAN}<owner>/<repo>${C_RESET}      Runner dedicado a um repositorio.
+  ${C_DIM}Nao existe runner a nivel de conta pessoal: repos de usuario so aceitam a
+  segunda forma, um runner por repo. Cada alvo usa GITHUB_TOKEN_<OWNER> se essa
+  variavel existir, senao GITHUB_TOKEN — um PAT fine-grained so vale para o seu
+  proprio Resource owner.${C_RESET}
 
 ${C_BOLD}WORKFLOW LABELS${C_RESET}
   Each runner gets labels: ${C_DIM}\${RUNNER_LABELS},wsl2-<id>${C_RESET}
@@ -92,7 +108,7 @@ EOF
 cmd_setup() {
   echo "${C_BOLD}runner-mgr setup${C_RESET}"
   echo
-  local token repo labels
+  local token targets labels
   if [[ -f "$RM_ENV" ]]; then
     log_warn "$RM_ENV already exists. Re-running will overwrite it."
     read -rp "Continue? [y/N] " ans
@@ -101,12 +117,17 @@ cmd_setup() {
 
   # -s: sem eco. Antes o PAT ficava visivel na tela, no scrollback e em
   # qualquer gravacao de sessao (script, asciinema, screen share).
-  read -rsp "GitHub Personal Access Token (scope: repo): " token
+  read -rsp "GitHub Personal Access Token: " token
   echo
   [[ -n "$token" ]] || die "Token required."
 
-  read -rp "Target repo (owner/name) [Boa-Thomas/Sistema-FP]: " repo
-  repo="${repo:-Boa-Thomas/Sistema-FP}"
+  echo
+  echo "Alvo do runner. Use 'org:<org>' para um pool que serve TODOS os repos da"
+  echo "organizacao, ou '<owner>/<repo>' para um runner dedicado a um repo."
+  echo "Repos de conta pessoal so aceitam a forma <owner>/<repo> — o GitHub nao"
+  echo "tem runner a nivel de usuario."
+  read -rp "Alvo(s), separados por virgula: " targets
+  [[ -n "$targets" ]] || die "Pelo menos um alvo e obrigatorio."
 
   read -rp "Extra labels (comma separated) [self-hosted,linux,x64,wsl2]: " labels
   labels="${labels:-self-hosted,linux,x64,wsl2}"
@@ -116,7 +137,7 @@ cmd_setup() {
   install -m 600 /dev/null "$RM_ENV" || die "Nao consegui criar $RM_ENV"
   cat > "$RM_ENV" <<EOF
 GITHUB_TOKEN=$token
-GITHUB_REPO=$repo
+RUNNER_TARGETS=$targets
 RUNNER_LABELS=$labels
 RUNNER_WORKDIR=_work
 RUNNER_GROUP=default
@@ -132,9 +153,13 @@ EOF
   chmod 600 "$RM_ENV"
 
   load_env || die "Nao consegui reler $RM_ENV"
-  log_info "Validating token + repo access..."
-  gh_validate_auth
-  warn_if_public_repo
+  log_info "Validando token + acesso aos alvos..."
+  local t
+  for t in $(rm_targets); do
+    gh_validate_auth "$t"
+    warn_if_public_repo "$t"
+    log_ok "$(target_label "$t"): ok"
+  done
   log_ok "Setup complete. Run: runner-mgr up 4"
 }
 
@@ -188,17 +213,38 @@ cmd_capacity() {
 
 cmd_up() {
   require_env
-  gh_validate_auth
-  warn_if_public_repo
 
-  # Parse optional --force flag (may appear before or after N).
-  local force=0 n=""
+  # Parse optional --force / --target (podem vir antes ou depois de N).
+  local force=0 n="" target="" expect_target=0
   for arg in "$@"; do
+    if (( expect_target )); then target="$arg"; expect_target=0; continue; fi
     case "$arg" in
-      --force) force=1 ;;
-      *)       n="$arg" ;;
+      --force)    force=1 ;;
+      --target)   expect_target=1 ;;
+      --target=*) target="${arg#--target=}" ;;
+      *)          n="$arg" ;;
     esac
   done
+  (( expect_target )) && die "up: --target exige um valor (ex.: --target org:minha-org)"
+
+  if [[ -n "$target" ]]; then
+    local norm; norm="$(target_normalize "$target")"
+    [[ -n "$norm" ]] || die "up: alvo invalido '$target' — use org:<org> ou <owner>/<repo>"
+    # O alvo tem de estar no .env: e la que mora o token dele e o que o monitor
+    # de fila varre. Provisionar um alvo solto criaria um runner que ninguem
+    # supervisiona.
+    # Nada de 'rm_targets | grep -q': com pipefail, o grep -q sai no primeiro
+    # match, rm_targets leva SIGPIPE (141) e o pipeline "falha" — intermitente.
+    grep -qxF "$norm" <<<"$(rm_targets)" \
+      || die "up: alvo '$norm' nao esta em RUNNER_TARGETS — adicione ao .env primeiro (veja 'runner-mgr targets')"
+    target="$norm"
+  else
+    target="$(default_target)"
+  fi
+
+  gh_validate_auth "$target"
+  warn_if_public_repo "$target"
+
   n="${n:-1}"
   [[ "$n" =~ ^[0-9]+$ ]] || die "up: expected a number, got '$n'"
   (( n > 0 )) || die "up: N must be > 0"
@@ -233,11 +279,11 @@ cmd_up() {
     log_warn "Proceeding despite oversubscription (--force)."
   fi
 
-  log_info "Provisioning $n runner(s)..."
+  log_info "Provisionando $n runner(s) em $(target_label "$target")..."
   local i id
   for ((i=1; i<=n; i++)); do
     id=$(next_runner_id)
-    provision_runner "$id"
+    provision_runner "$id" "$target"
   done
   echo
   cmd_status
@@ -416,17 +462,127 @@ cmd_uninstall_queue_monitor() {
 
 cmd_list() {
   require_env
-  local json; json=$(gh_list_runners) || die "list: nao consegui consultar a API do GitHub"
-  printf '%s' "$json" | jq -r '
-    ["ID","NAME","STATUS","BUSY","LABELS"],
-    (.[] | [
-      .id,
-      .name,
-      .status,
-      (.busy|tostring),
-      (.labels | map(.name) | join(","))
-    ]) | @tsv
-  ' | column -t -s $'\t'
+  local t json rc=0
+  for t in $(rm_targets); do
+    printf '\n%s%s%s\n' "$C_BOLD" "$(target_label "$t")" "$C_RESET"
+    # Um alvo inacessivel nao esconde os demais, mas o comando sai com erro.
+    if ! json=$(gh_list_runners "$t"); then
+      log_error "list: nao consegui consultar $(target_label "$t")"; rc=1; continue
+    fi
+    printf '%s' "$json" | jq -r '
+      ["ID","NAME","STATUS","BUSY","LABELS"],
+      (.[] | [
+        .id,
+        .name,
+        .status,
+        (.busy|tostring),
+        (.labels | map(.name) | join(","))
+      ]) | @tsv
+    ' | column -t -s $'\t'
+  done
+  return "$rc"
+}
+
+# Mostra os alvos configurados, qual token cada um usa e o que esse token pode
+# de fato fazer. Existe porque a falha mais comum aqui nao e de codigo: e um
+# PAT fine-grained com "Resource owner" errado (404) ou sem a permissao de
+# self-hosted runners (403) — dois erros que so aparecem na hora do 'up'.
+cmd_targets() {
+  require_env
+  local t code base kind
+  # Largura dinamica: rotulos de repo passam facil dos 30 caracteres.
+  local tw=6 vw=9 s2
+  for t in $(rm_targets); do
+    s2="$(target_label "$t")";     (( ${#s2} > tw )) && tw=${#s2}
+    s2="$(target_token_var "$t")"; (( ${#s2} > vw )) && vw=${#s2}
+  done
+  printf "%s%-${tw}s %-${vw}s %-8s %s%s\n" "$C_BOLD" "TARGET" "TOKEN VAR" "RUNNERS" "ACESSO" "$C_RESET"
+  for t in $(rm_targets); do
+    base="$(gh_base "$t")"
+    kind="$(target_kind "$t")"
+    local n_local; n_local=$(list_local_runners_for "$t" | wc -l)
+    code=$(gh_can_admin_runners "$t")
+    local verdict
+    case "$code" in
+      201) verdict="${C_GREEN}ok${C_RESET} — pode registrar runner" ;;
+      403) if [[ "$kind" == "org" ]]; then
+             verdict="${C_RED}403${C_RESET} — falta Organization permissions → Self-hosted runners: Read and write"
+           else
+             verdict="${C_RED}403${C_RESET} — falta Repository permissions → Administration: Read and write"
+           fi ;;
+      404) verdict="${C_RED}404${C_RESET} — token nao alcanca este owner (Resource owner errado?)" ;;
+      401) verdict="${C_RED}401${C_RESET} — token invalido/expirado" ;;
+      *)   verdict="${C_YELLOW}${code}${C_RESET}" ;;
+    esac
+    printf "%-${tw}s %-${vw}s %-8s %b\n" \
+      "$(target_label "$t")" "$(target_token_var "$t")" "$n_local" "$verdict"
+  done
+}
+
+# Grava um token no .env sem que ele passe pela linha de comando.
+#
+# Existe porque a forma obvia — editar a linha na mao, ou um `sed -i` com o
+# token embutido — ja custou caro neste projeto: um token bom foi perdido por
+# sobrescrita da linha GITHUB_TOKEN=, e o monitor de fila ficou cego ate alguem
+# gerar outro. Aqui o valor e lido em silencio (nunca vai para o histórico do
+# shell nem para a tela), VALIDADO contra a API antes de qualquer escrita, e o
+# .env so e tocado depois de um backup datado.
+cmd_set_token() {
+  local var="${1:-}"
+  [[ -n "$var" ]] || die "set-token: uso — runner-mgr set-token <VARIAVEL>
+     ex.: runner-mgr set-token GITHUB_TOKEN            (token da organizacao)
+          runner-mgr set-token GITHUB_TOKEN_PERSONAL   (token da conta pessoal)"
+  # Lista branca: impede que um erro de digitacao escreva uma variavel qualquer.
+  [[ "$var" =~ ^GITHUB_TOKEN(_[A-Z0-9_]+)?$ ]] \
+    || die "set-token: variavel '$var' fora do padrao GITHUB_TOKEN[_SUFIXO]"
+  [[ -f "$RM_ENV" ]] || die "set-token: $RM_ENV nao existe — rode 'runner-mgr setup' antes"
+
+  local val
+  read -rsp "Cole o valor de ${var} (nao aparece na tela): " val; echo
+  val="${val//[[:space:]]/}"
+  [[ -n "$val" ]] || die "Valor vazio — nada foi alterado."
+  # Mesma regra do require_env: o valor vai entre aspas para o config do curl e
+  # sem escape para o .env, que e lido literalmente (nao por `source`).
+  [[ "$val" =~ ^[A-Za-z0-9_.~-]+$ ]] || die "Token com caracteres inesperados — nada foi alterado."
+
+  # Valida ANTES de escrever: um token ruim nunca chega a substituir um bom.
+  log_info "Validando com o GitHub..."
+  local who
+  # Header pelo stdin: token no argv fica visivel em /proc/<pid>/cmdline.
+  who=$(printf 'header = "Authorization: Bearer %s"\n' "$val" | curl -sS -m 20 --config - \
+        -H "Accept: application/vnd.github+json" \
+        https://api.github.com/user 2>/dev/null | jq -r '.login // empty')
+  [[ -n "$who" ]] || die "GitHub rejeitou o token (401) — nada foi alterado."
+  log_ok "Token valido — conta: $who"
+
+  local bak="${RM_ENV}.bak-$(date +%Y%m%d-%H%M%S)"
+  cp -a "$RM_ENV" "$bak"
+  log_info "Backup: $(basename "$bak")"
+
+  # Reescreve so a linha da variavel, sem sed: assim nenhum caractere do token
+  # pode ser interpretado como delimitador ou metacaractere de regex.
+  # mktemp nasce 600: o token nunca fica legivel por outros, nem por um instante.
+  local tmp replaced=0 line
+  tmp="$(mktemp "${RM_ENV}.XXXXXX")" || die "mktemp falhou — nada foi alterado."
+  {
+    while IFS= read -r line || [[ -n "$line" ]]; do
+      if [[ "$line" == "${var}="* ]]; then
+        printf '%s=%s\n' "$var" "$val"
+        replaced=1
+      else
+        printf '%s\n' "$line"
+      fi
+    done < "$RM_ENV"
+    (( replaced )) || printf '%s=%s\n' "$var" "$val"
+  } > "$tmp"
+  mv -f "$tmp" "$RM_ENV"
+  chmod 600 "$RM_ENV"
+  if (( replaced )); then log_ok "$var atualizada em .env"; else log_ok "$var adicionada ao .env"; fi
+
+  # Mostra o efeito real da troca, que e o que interessa.
+  echo
+  require_env
+  cmd_targets
 }
 
 cmd_logs() {
@@ -445,16 +601,17 @@ cmd_logs() {
 
 cmd_clean() {
   require_env
-  log_info "Removing offline runners from GitHub..."
-  local count=0 listing
-  listing=$(gh_list_runners) \
-    || die "clean: nao consegui listar os runners no GitHub — abortando (nada foi apagado)."
-
-  while IFS=$'\t' read -r gid name status; do
-    [[ "$status" == "offline" ]] || continue
-    log_info "Deleting offline: $name (id=$gid)"
-    if gh_delete_runner "$gid"; then count=$((count+1)); fi
-  done < <(printf '%s' "$listing" | jq -r '.[] | [.id, .name, .status] | @tsv')
+  local count=0 t listing gid name status
+  for t in $(rm_targets); do
+    log_info "Removendo runners offline de $(target_label "$t")..."
+    listing=$(gh_list_runners "$t") \
+      || { log_warn "clean: nao consegui listar $(target_label "$t") — nada apagado neste alvo."; continue; }
+    while IFS=$'\t' read -r gid name status; do
+      [[ "$status" == "offline" ]] || continue
+      log_info "Deleting offline: $name (id=$gid)"
+      if gh_delete_runner "$t" "$gid"; then count=$((count+1)); fi
+    done < <(printf '%s' "$listing" | jq -r '.[] | [.id, .name, .status] | @tsv')
+  done
 
   log_info "Cleaning up local runner dirs without process or registration..."
   local id
@@ -472,9 +629,10 @@ cmd_clean() {
     # registrado-e-parado era tratado como orfao — diretorio apagado, registro
     # pendurado. Precisou de uma confirmacao dupla so para contornar isso.
     # Agora `gh_runner_id_by_name` devolve != 0 quando a chamada nao deu certo,
-    # e a distincao e explicita.
+    # e a distincao e explicita. A consulta e feita no ALVO DESTE runner:
+    # perguntar ao alvo errado diria "nao conheco" sobre um runner registrado.
     local gh_id
-    if ! gh_id=$(gh_runner_id_by_name "$name"); then
+    if ! gh_id=$(gh_runner_id_by_name "$(runner_target "$id")" "$name"); then
       log_warn "runner-$id: API do GitHub indisponivel — mantendo o diretorio por seguranca."
       continue
     fi
@@ -512,6 +670,9 @@ main() {
   case "$cmd" in
     help|-h|--help) cmd_help; return ;;
     setup)          cmd_setup "$@"; return ;;
+    # Fora do require_env de proposito: e justamente o comando que conserta um
+    # .env com token invalido, entao nao pode exigir um .env valido para rodar.
+    set-token)      cmd_set_token "$@"; return ;;
     capacity)       cmd_capacity "$@"; return ;;
     logs)           cmd_logs "$@"; return ;;
     logs-watchdog)  cmd_logs_watchdog "$@"; return ;;
@@ -534,6 +695,7 @@ main() {
     queue-check)       cmd_queue_check "$@" ;;
     install-queue-monitor) cmd_install_queue_monitor "$@" ;;
     list)     cmd_list "$@" ;;
+    targets)  cmd_targets "$@" ;;
     clean)    cmd_clean "$@" ;;
     update)   cmd_update "$@" ;;
     *)        log_error "Unknown command: $cmd"; cmd_help; exit 1 ;;

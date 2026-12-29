@@ -24,14 +24,22 @@ process_stats() {
 render_status() {
   require_env
 
-  # Falha de API nao pode passar por "nenhum runner registrado": a tabela
-  # ficaria toda com "—" e pareceria frota vazia. Marca e diz.
-  local gh_json gh_ok=1
-  gh_json=$(gh_list_runners 2>/dev/null) || { gh_ok=0; gh_json='[]'; }
+  # Uma consulta por ALVO, nao por runner: varios runners compartilham o mesmo
+  # alvo e repetir a chamada gastaria rate limit a toa (o monitor ao vivo
+  # redesenha a cada 2s). Falha de API vira '[]' para a tabela ainda mostrar o
+  # lado local, mas fica marcada em gh_failed: "nao consegui perguntar" nao pode
+  # passar por "nenhum runner registrado".
+  local -A gh_by_target=() gh_failed=()
+  local t targets
+  targets="$(rm_targets)"
+  for t in $targets; do
+    gh_by_target["$t"]=$(gh_list_runners "$t" 2>/dev/null) \
+      || { gh_failed["$t"]=1; gh_by_target["$t"]='[]'; }
+  done
 
   # Header
-  printf '%s\n' "${C_BOLD}Runners Manager — ${GITHUB_REPO}${C_RESET}"
-  printf '%s\n' "${C_DIM}$(date '+%Y-%m-%d %H:%M:%S')  •  $(hostname)${C_RESET}"
+  printf '%s\n' "${C_BOLD}Runners Manager${C_RESET}"
+  printf '%s\n' "${C_DIM}$(date '+%Y-%m-%d %H:%M:%S')  •  $(hostname)  •  alvos: $(echo "$targets" | while read -r t; do [[ -n "$t" ]] && printf '%s ' "$(target_label "$t")"; done)${C_RESET}"
   echo
 
   # System summary
@@ -43,18 +51,27 @@ render_status() {
     "$C_BOLD" "$C_RESET" "$cpus" "$mem_used" "$mem_total" "$load"
   echo
 
-  # Table header
-  printf '%s%-4s %-30s %-9s %-7s %-8s %-9s %-10s %s%s\n' \
-    "$C_BOLD" "ID" "NAME" "PROC" "CPU%" "RAM(MB)" "UPTIME" "GH STATUS" "BUSY" "$C_RESET"
-
-  local ids id name pid cpu rss started uptime gh_status busy color
+  # Larguras calculadas, nao fixas: "repo/<org>/<nome>" chega a
+  # 36 caracteres e estourava a coluna de 26, empurrando toda a linha.
+  local ids id name pid cpu rss started uptime gh_status busy color rtarget gh_json
+  local nw=4 tw=6 s
   ids=$(list_local_runners)
+  for id in $ids; do
+    s="$(runner_state_get "$id" "name")"; (( ${#s} > nw )) && nw=${#s}
+    s="$(target_label "$(runner_target "$id")")"; (( ${#s} > tw )) && tw=${#s}
+  done
+
+  # Table header
+  printf "%s%-4s %-${nw}s %-${tw}s %-9s %-7s %-8s %-9s %-10s %s%s\n" \
+    "$C_BOLD" "ID" "NAME" "TARGET" "PROC" "CPU%" "RAM(MB)" "UPTIME" "GH STATUS" "BUSY" "$C_RESET"
+
   if [[ -z "$ids" ]]; then
     printf '%s(no local runners — start with: runner-mgr up N)%s\n' "$C_DIM" "$C_RESET"
   fi
 
   for id in $ids; do
     name=$(runner_state_get "$id" "name")
+    rtarget="$(runner_target "$id")"
     pid=$(cat "$(runner_pidfile "$id")" 2>/dev/null || echo "")
     started=$(runner_state_get "$id" "started_at")
     uptime="—"
@@ -67,7 +84,15 @@ render_status() {
       cpu="—"; rss="—"; proc_status="${C_RED}stopped${C_RESET}"
     fi
 
-    # GitHub view
+    # Visao do GitHub — do alvo DESTE runner. Um runner cujo alvo saiu do
+    # RUNNER_TARGETS nao tem json carregado; busca sob demanda em vez de
+    # aparecer como offline, que seria um diagnostico falso.
+    gh_json="${gh_by_target[$rtarget]:-}"
+    if [[ -z "$gh_json" ]]; then
+      gh_json=$(gh_list_runners "$rtarget" 2>/dev/null) \
+        || { gh_failed["$rtarget"]=1; gh_json='[]'; }
+      gh_by_target["$rtarget"]="$gh_json"
+    fi
     gh_status=$(echo "$gh_json" | jq -r --arg n "$name" \
       '.[] | select(.name == $n) | .status' | head -1)
     busy=$(echo "$gh_json" | jq -r --arg n "$name" \
@@ -84,24 +109,28 @@ render_status() {
       *)     busy="—" ;;
     esac
 
-    printf '%-4s %-30s %-18s %-7s %-8s %-9s %s%-10s%s %s\n' \
-      "$id" "${name:-—}" "$proc_status" "$cpu" "$rss" "$uptime" \
+    printf "%-4s %-${nw}s %-${tw}s %-18s %-7s %-8s %-9s %s%-10s%s %s\n" \
+      "$id" "${name:-—}" "$(target_label "$rtarget")" "$proc_status" "$cpu" "$rss" "$uptime" \
       "$color" "$gh_status" "$C_RESET" "$busy"
   done
 
-  # Summary
+  # Summary — uma linha por alvo. Somar tudo num numero so escondia o caso que
+  # mais importa aqui: um alvo inteiro sem runner online enquanto outro vai bem.
   echo
   local total online_count busy_count
-  total=$(echo "$gh_json" | jq 'length')
-  online_count=$(echo "$gh_json" | jq '[.[] | select(.status=="online")] | length')
-  busy_count=$(echo "$gh_json" | jq '[.[] | select(.busy==true)] | length')
-  if (( gh_ok )); then
-    printf '%sGitHub:%s %d total  •  %d online  •  %d busy\n' \
-      "$C_BOLD" "$C_RESET" "$total" "$online_count" "$busy_count"
-  else
-    printf '%sGitHub:%s %sindisponivel — a coluna GH STATUS acima nao reflete a realidade%s\n' \
-      "$C_BOLD" "$C_RESET" "$C_RED" "$C_RESET"
-  fi
+  for t in "${!gh_by_target[@]}"; do
+    if [[ -n "${gh_failed[$t]:-}" ]]; then
+      printf "%s%-${tw}s%s %sGitHub indisponivel — GH STATUS acima nao reflete a realidade%s\n" \
+        "$C_BOLD" "$(target_label "$t")" "$C_RESET" "$C_RED" "$C_RESET"
+      continue
+    fi
+    gh_json="${gh_by_target[$t]}"
+    total=$(echo "$gh_json" | jq 'length')
+    online_count=$(echo "$gh_json" | jq '[.[] | select(.status=="online")] | length')
+    busy_count=$(echo "$gh_json" | jq '[.[] | select(.busy==true)] | length')
+    printf "%s%-${tw}s%s %d total  •  %d online  •  %d busy\n" \
+      "$C_BOLD" "$(target_label "$t")" "$C_RESET" "$total" "$online_count" "$busy_count"
+  done
 
   local bogus; bogus="$(list_bogus_runner_dirs)"
   if [[ -n "$bogus" ]]; then
