@@ -74,18 +74,24 @@ install_runner_files() {
   tar -xzf "$tarball" -C "$dir"
 }
 
-# Register a runner with GitHub.
+# Register a runner with GitHub, no alvo informado.
 configure_runner() {
   require_runner_id "$1"
-  local id="$1" name labels dir token
+  local id="$1" target="$2" name labels dir token url
   name="runner-$(hostname)-${id}"
   labels="${RUNNER_LABELS:-self-hosted,linux,x64,wsl2},wsl2-${id}"
   dir="$(runner_dir "$id")"
-  token=$(gh_registration_token)
+  token=$(gh_registration_token "$target") || die "runner-$id: sem registration token — abortando"
+  url="$(target_url "$target")"
+
+  # O alvo vai para o state ANTES do config.sh. Se o registro falhar no meio, o
+  # diretorio ja existe e remove_runner precisa saber em qual alvo tentar
+  # desregistrar; sem isso ele cairia no default_target e mexeria no alvo errado.
+  runner_state_set "$id" "target" "$target"
 
   local -a args=(
     --unattended
-    --url "https://github.com/${GITHUB_REPO}"
+    --url "$url"
     --token "$token"
     --name "$name"
     --labels "$labels"
@@ -97,7 +103,7 @@ configure_runner() {
 
   local mode="persistente"
   [[ "${RUNNER_EPHEMERAL}" == "1" ]] && mode="efemero"
-  log_info "Registering '$name' (${mode}, labels: $labels)..."
+  log_info "Registrando '$name' em $(target_label "$target") (${mode}, labels: $labels)..."
   ( cd "$dir" && ./config.sh "${args[@]}" ) \
     >> "$(runner_log "$id")" 2>&1 \
     || die "Configuration failed — see $(runner_log "$id")"
@@ -105,7 +111,7 @@ configure_runner() {
   runner_state_set "$id" "name" "$name"
   runner_state_set "$id" "labels" "$labels"
   runner_state_set "$id" "registered_at" "$(date +%s)"
-  log_ok "Registered $name"
+  log_ok "Registered $name → $(target_label "$target")"
 }
 
 # Apaga o conteudo do _work sem seguir para fora do diretorio do runner.
@@ -133,7 +139,9 @@ ensure_registered() {
   fi
   [[ "${RUNNER_WIPE_WORK}" == "1" ]] && clean_runner_work "$id"
   log_info "runner-$id sem registracao (job efemero consumido) — reconfigurando..."
-  configure_runner "$id"
+  # No alvo em que ele ja estava, nunca no default: re-registrar no alvo errado
+  # moveria o runner de pool em silencio.
+  configure_runner "$id" "$(runner_target "$id")"
 }
 
 # Start runner in background. Captures PID + logs.
@@ -267,16 +275,17 @@ stop_runner() {
 # Unregister runner from GitHub and delete local files.
 remove_runner() {
   require_runner_id "$1"
-  local id="$1" dir name gh_id
+  local id="$1" dir name gh_id target
   dir="$(runner_dir "$id")"
   name=$(runner_state_get "$id" "name")
+  target="$(runner_target "$id")"
 
   stop_runner "$id" || true
 
   if [[ -d "$dir" && -x "$dir/config.sh" ]]; then
     local token
-    if token=$(gh_remove_token 2>/dev/null); then
-      log_info "Unregistering runner-$id from GitHub..."
+    if token=$(gh_remove_token "$target" 2>/dev/null); then
+      log_info "Desregistrando runner-$id de $(target_label "$target")..."
       ( cd "$dir" && ./config.sh remove --token "$token" ) \
         >> "$(runner_log "$id")" 2>&1 \
         || log_warn "Local unregister failed, will try API delete"
@@ -284,10 +293,10 @@ remove_runner() {
   fi
 
   if [[ -n "$name" ]]; then
-    if gh_id=$(gh_runner_id_by_name "$name"); then
+    if gh_id=$(gh_runner_id_by_name "$target" "$name"); then
       if [[ -n "$gh_id" ]]; then
         log_info "Force-deleting GitHub runner $name (id=$gh_id)..."
-        gh_delete_runner "$gh_id" || true
+        gh_delete_runner "$target" "$gh_id" || true
       fi
     else
       # gh_list_runners falhou. Antes isso era indistinguivel de "nao existe" e
@@ -304,12 +313,12 @@ remove_runner() {
   log_ok "runner-$id removed"
 }
 
-# Provision a new runner end-to-end.
+# Provision a new runner end-to-end, no alvo informado.
 provision_runner() {
   require_runner_id "$1"
-  local id="$1" version="${2:-}" tarball
+  local id="$1" target="$2" version="${3:-}" tarball
   tarball=$(ensure_runner_tarball "$version")
   install_runner_files "$id" "$tarball"
-  configure_runner "$id"
+  configure_runner "$id" "$target"
   start_runner "$id"
 }

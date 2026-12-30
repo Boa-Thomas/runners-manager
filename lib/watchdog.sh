@@ -8,8 +8,9 @@
 # runner that keeps dying shortly after each restart (a poison workload) with
 # exponential backoff so it can't hot-loop. Every action is logged for auditing.
 #
-# A runner an operator deliberately stopped ('runner-mgr stop') carries
-# desired_state=stopped and is left down.
+# So e supervisionado o runner com desired_state=running. Um que o operador
+# parou ('runner-mgr stop') carrega desired_state=stopped e fica no chao; um
+# ainda em provisionamento nao tem a chave e tambem nao e tocado.
 
 # shellcheck disable=SC1091
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
@@ -76,12 +77,29 @@ watchdog_loop() {
     for id in $(list_local_runners); do
       (( running )) || break
 
-      # Honour an intentional 'runner-mgr stop' — never resurrect it.
+      # So ressuscita runner que JA subiu com sucesso ao menos uma vez, isto e,
+      # com desired_state=running gravado por start_runner. Qualquer outro
+      # valor fica de fora: "stopped" de um 'runner-mgr stop' deliberado, e
+      # tambem a AUSENCIA da chave.
+      #
+      # A ausencia importa tanto quanto o "stopped". O state file passa a
+      # existir em configure_runner (que grava 'target' antes de chamar o
+      # config.sh), mas desired_state so aparece no fim de start_runner — uma
+      # janela de varios segundos por runner. Tratar "nao e stopped" como
+      # "deveria estar de pe" fazia o watchdog chamar start_runner em cima de
+      # um runner que o 'up' ainda estava provisionando: visto em 14/09 durante
+      # um 'up 4', com dois runners reiniciados no meio do processo. Como
+      # start_runner faz scope_teardown antes de subir, o segundo start derruba
+      # o primeiro — no pior caso matando um runner que acabou de pegar job.
       local desired
       desired=$(runner_state_get "$id" "desired_state") || true
-      if [[ "$desired" == "stopped" ]]; then
+      if [[ "$desired" != "running" ]]; then
         if [[ -z "${skipped[$id]:-}" ]]; then
-          wd_log "runner-$id intentionally stopped — leaving down"
+          if [[ "$desired" == "stopped" ]]; then
+            wd_log "runner-$id intentionally stopped — leaving down"
+          else
+            wd_log "runner-$id sem desired_state (provisionamento em curso?) — nao vou tocar"
+          fi
           skipped["$id"]=1
         fi
         continue

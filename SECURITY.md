@@ -7,10 +7,21 @@ o código defende, o que ele **não** defende, e o que precisa ser feito fora de
 
 ## Modelo de ameaça
 
-O repositório alvo (`GITHUB_REPO`) é **público**. Isso significa que um PR de
-fork, aberto por qualquer pessoa na internet, pode executar código nesta
-máquina. A própria documentação do GitHub desaconselha self-hosted runners em
-repositórios públicos exatamente por isso.
+Os alvos ficam em `RUNNER_TARGETS`: uma organização inteira (`org:<org>`) ou um
+repositório (`<owner>/<repo>`). O `GITHUB_REPO` antigo ainda vale como alvo
+único. Se algum repositório alcançado for **público**, um PR de fork, aberto por
+qualquer pessoa na internet, pode executar código nesta máquina. A própria
+documentação do GitHub desaconselha self-hosted runners em repositórios públicos
+exatamente por isso. `setup` e `up` avisam quando o alvo é público ou é uma
+organização com algum repositório público visível ao token.
+
+Um alvo `org:` amplia a superfície: qualquer repositório da organização que possa
+usar o grupo de runners executa código aqui, inclusive os criados depois.
+Restrinja o grupo aos repositórios necessários nas configurações da organização.
+
+Os tokens de **todos** os alvos ficam no mesmo `.env`. Um job de um alvo consegue
+ler o token dos outros: separar por owner limita o alcance de cada token, não
+isola um alvo do outro.
 
 O adversário assumido, portanto, é: **código arbitrário rodando dentro de um job
 de CI, nesta máquina, com o mesmo usuário que roda o `runner-mgr`.**
@@ -30,7 +41,7 @@ Auditoria de 27/08/2026, commit `f1f97ed`. Cada item tem teste em
 | Execução via cache | Um job trocava o tarball em `cache/` e o próximo `up` executava o binário do atacante | SHA256 conferido contra a release, inclusive no cache hit |
 | `rm -rf` fora de escopo | `down '1/../../vitima'` apagava fora de `runners/` | `safe_rm_runner_dir` reconfere o caminho resolvido |
 | Execução via `.env` | Um `$(...)` em qualquer valor rodava como nós | `.env` é parseado como dado, com allowlist de chaves |
-| Contaminação entre jobs | O que um job deixava plantado atendia o próximo | `RUNNER_EPHEMERAL=1` + limpeza do `_work` |
+| Contaminação entre jobs | O que um job deixava plantado atendia o próximo | `RUNNER_EPHEMERAL=1` + limpeza do `_work` (padrão; pode ser desligado, veja abaixo) |
 | PID reciclado | `stop` mandava SIGKILL para o grupo de um processo alheio | Identidade confirmada pelo cwd em `/proc` |
 | Falha de API silenciosa | 401/403/rate limit virava `[]`, e decisões destrutivas rodavam em cima disso | `gh_curl` checa status e propaga erro |
 
@@ -48,6 +59,11 @@ job malicioso consegue:
 O `--ephemeral` reduz a *persistência* (o runner não carrega estado de um job
 para o próximo), mas não impede nada durante a janela em que o job roda.
 
+Com `RUNNER_EPHEMERAL=0` essa defesa **não existe**: o runner é persistente, o
+`_work` não é limpo entre jobs, e o que um job deixa plantado atende o próximo,
+que pode ser de outro repositório da mesma organização. Só é razoável quando
+todos os repositórios alcançados são privados e quem abre PR é de confiança.
+
 Duas exposições menores também permanecem, por limitação da ferramenta:
 
 - O registration token vai no argv do `config.sh` — o runner do GitHub não aceita
@@ -58,7 +74,7 @@ Duas exposições menores também permanecem, por limitação da ferramenta:
 
 ## O que fazer, em ordem de retorno
 
-1. **Exigir aprovação para PRs de fork.** No repositório alvo:
+1. **Exigir aprovação para PRs de fork.** Em cada repositório público alcançado:
    Settings → Actions → General → "Fork pull request workflows from outside
    collaborators" → **Require approval for all outside collaborators**. O padrão
    de repositório público ("first-time contributors") não basta: uma conta com
@@ -71,8 +87,9 @@ Duas exposições menores também permanecem, por limitação da ferramenta:
    fecha a leitura do `.env`. Custa uma mudança no modelo de deploy.
 
 3. **PAT fine-grained com o mínimo.** Em vez de um PAT clássico com escopo
-   `repo`, um fine-grained com apenas *Administration: read/write* no
-   repositório alvo. Não impede o roubo, mas reduz o que o token roubado faz.
+   `repo`, um fine-grained por owner, com apenas *Administration:
+   read/write* (alvo repositório) ou *Self-hosted runners: read/write* (alvo
+   organização). Não impede o roubo, mas reduz o que o token roubado faz.
 
 4. **ntfy self-hosted, ou tópico com ACL e `NTFY_TOKEN`.**
 
